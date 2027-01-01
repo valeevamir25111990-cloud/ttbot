@@ -1,4 +1,4 @@
-import os, re, time, tempfile, shutil, threading
+import os, re, time, tempfile, shutil, threading, subprocess
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import requests
@@ -14,14 +14,14 @@ def get_updates(offset=None):
         r.raise_for_status()
         return r.json().get("result", [])
     except Exception as e:
-        print("getUpdates error:", e); time.sleep(2); return []
+        print("getUpdates error:", e, flush=True); time.sleep(2); return []
 
 def send(chat_id, text):
     try:
         requests.post(f"{API}/sendMessage", json={"chat_id": chat_id, "text": text,
             "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=20)
     except Exception as e:
-        print("send error:", e)
+        print("send error:", e, flush=True)
 
 def send_audio(chat_id, path, caption="", title="TikTok audio", performer="unknown"):
     try:
@@ -30,19 +30,29 @@ def send_audio(chat_id, path, caption="", title="TikTok audio", performer="unkno
                 "performer": performer[:64], "caption": caption[:1024], "parse_mode": "HTML"},
                 files={"audio": (Path(path).name, f, "audio/mpeg")}, timeout=120)
     except Exception as e:
-        print("sendAudio error:", e)
+        print("sendAudio error:", e, flush=True)
 
-def tikwm_audio_url(url):
-    try:
-        r = requests.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1},
-                          timeout=30, headers={"User-Agent": "Mozilla/5.0"})
-        j = r.json()
-        if j.get("code") == 0 and j.get("data"):
-            m = j["data"].get("music")
-            if m:
-                return "https://www.tikwm.com" + m if m.startswith("/") else m
-    except Exception as e:
-        print("tikwm error:", e)
+def download_audio(url):
+    d = Path(tempfile.mkdtemp(prefix="tt_"))
+    out = d / "audio.mp3"
+    cmd = [
+        "yt-dlp", "--no-playlist", "--no-warnings",
+        "-x", "--audio-format", "mp3",
+        "-o", str(d / "audio.%(ext)s"),
+        url,
+    ]
+    for attempt in range(2):
+        try:
+            subprocess.run(cmd, timeout=90, capture_output=True)
+            files = list(d.glob("audio.*"))
+            if files and files[0].stat().st_size > 1000:
+                print("downloaded:", files[0].name, files[0].stat().st_size, flush=True)
+                return files[0]
+            print("yt-dlp empty result", flush=True)
+        except Exception as e:
+            print("yt-dlp error:", e, flush=True)
+            time.sleep(2)
+    shutil.rmtree(d, ignore_errors=True)
     return None
 
 def recognize(audio_path):
@@ -60,18 +70,8 @@ def recognize(audio_path):
                         "album": res.get("album", ""), "url": res.get("song_link") or ""}
             return None
         except Exception as e:
-            print(f"audd error ({attempt+1}):", e); time.sleep(3)
+            print(f"audd error ({attempt+1}):", e, flush=True); time.sleep(3)
     return None
-
-def download(url, dest):
-    for attempt in range(3):
-        try:
-            r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
-            if r.status_code == 200 and len(r.content) > 1000:
-                Path(dest).write_bytes(r.content); return True
-        except Exception as e:
-            print(f"download error ({attempt+1}):", e); time.sleep(2)
-    return False
 
 def handle(message):
     chat_id = message["chat"]["id"]
@@ -82,18 +82,14 @@ def handle(message):
     if not m:
         send(chat_id, "Не вижу ссылку TikTok."); return
 
-    send(chat_id, "⏳ Получаю аудио...")
-    audio_url = tikwm_audio_url(m.group(0).strip())
-    if not audio_url:
+    send(chat_id, "⏳ Скачиваю аудио...")
+    mp3 = download_audio(m.group(0).strip())
+    if not mp3:
         send(chat_id, "❌ Не удалось получить аудио."); return
 
-    d = Path(tempfile.mkdtemp(prefix="tt_"))
-    mp3 = d / "audio.mp3"
-    send(chat_id, "🎧 Скачиваю и распознаю...")
-    if not download(audio_url, mp3):
-        send(chat_id, "❌ Не удалось скачать mp3."); shutil.rmtree(d, ignore_errors=True); return
-
+    send(chat_id, "🎧 Распознаю трек...")
     track = recognize(mp3)
+
     title = track["title"] if track else "TikTok audio"
     artist = track["artist"] if track else "unknown"
     caption = f"🎵 <b>{title}</b>\nИсполнитель: {artist}"
@@ -102,18 +98,18 @@ def handle(message):
 
     send(chat_id, "📤 Отправляю mp3...")
     send_audio(chat_id, mp3, caption, title, artist)
-    shutil.rmtree(d, ignore_errors=True)
+    shutil.rmtree(mp3.parent, ignore_errors=True)
 
 def bot_loop():
     offset = None
-    print("Бот запущен")
+    print("Бот запущен", flush=True)
     while True:
         try:
             for u in get_updates(offset):
                 offset = u["update_id"] + 1
                 if "message" in u: handle(u["message"])
         except Exception as e:
-            print("loop error:", e); time.sleep(2)
+            print("loop error:", e, flush=True); time.sleep(2)
 
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
