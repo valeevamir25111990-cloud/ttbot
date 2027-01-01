@@ -125,15 +125,15 @@ def download_photo_via_page(url):
         text = r.text
         music_url = None
 
+        # 1) __UNIVERSAL_DATA_FOR_REHYDRATION__
         m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', text, re.S)
         if m:
             try:
                 data = json.loads(m.group(1))
-
                 def find_music(o):
                     nonlocal music_url
                     if isinstance(o, dict):
-                        if "music" in o and isinstance(o["music"], dict):
+                        if isinstance(o.get("music"), dict):
                             pu = o["music"].get("playUrl")
                             if pu:
                                 music_url = pu
@@ -143,18 +143,76 @@ def download_photo_via_page(url):
                     elif isinstance(o, list):
                         for v in o:
                             find_music(v)
-
                 find_music(data)
+                print("univ:", bool(music_url), flush=True)
             except Exception as e:
-                print("json parse error:", e, flush=True)
+                print("univ parse error:", e, flush=True)
 
+        # 2) __DEFAULT_SCOPE__
         if not music_url:
-            mm = re.search(r'"playUrl":"(https:[^"]+)"', text)
-            if mm:
-                music_url = mm.group(1).replace("\\u002F", "/").replace("\\/", "/")
+            m = re.search(r'<script id="__DEFAULT_SCOPE__"[^>]*>(.*?)</script>', text, re.S)
+            if m:
+                try:
+                    data = json.loads(m.group(1))
+                    def find_music2(o):
+                        nonlocal music_url
+                        if isinstance(o, dict):
+                            if isinstance(o.get("music"), dict):
+                                pu = o["music"].get("playUrl") or o["music"].get("playUrlV2")
+                                if pu:
+                                    music_url = pu
+                                    return
+                            for v in o.values():
+                                find_music2(v)
+                        elif isinstance(o, list):
+                            for v in o:
+                                find_music2(v)
+                    find_music2(data)
+                    print("scope:", bool(music_url), flush=True)
+                except Exception as e:
+                    print("scope parse error:", e, flush=True)
+
+        # 3) SIGI_STATE
+        if not music_url:
+            m = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', text, re.S)
+            if m:
+                try:
+                    data = json.loads(m.group(1))
+                    def find_music3(o):
+                        nonlocal music_url
+                        if isinstance(o, dict):
+                            if isinstance(o.get("music"), dict):
+                                pu = o["music"].get("playUrl")
+                                if pu:
+                                    music_url = pu
+                                    return
+                            for v in o.values():
+                                find_music3(v)
+                        elif isinstance(o, list):
+                            for v in o:
+                                find_music3(v)
+                    find_music3(data)
+                    print("sigi:", bool(music_url), flush=True)
+                except Exception as e:
+                    print("sigi parse error:", e, flush=True)
+
+        # 4) regex fallback
+        if not music_url:
+            for pat in [r'"playUrl":"(https:[^"]+)"',
+                        r'"music"\s*:\s*\{[^}]*?"playUrl"\s*:\s*"(https:[^"]+)"']:
+                mm = re.search(pat, text)
+                if mm:
+                    music_url = mm.group(1).replace("\\u002F", "/").replace("\\/", "/")
+                    break
 
         if not music_url:
             print("music url not found in page", flush=True)
+            try:
+                with open("/tmp/tiktok_page_dump.html", "w", encoding="utf-8") as f:
+                    f.write(text[:200000])
+                print("page saved to /tmp/tiktok_page_dump.html", flush=True)
+            except Exception:
+                pass
             shutil.rmtree(d, ignore_errors=True)
             return None
 
