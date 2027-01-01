@@ -1,4 +1,5 @@
-import os, re, time, tempfile, shutil
+import os, re, time, tempfile, shutil, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import requests
 
@@ -103,9 +104,7 @@ def handle(message):
     send_audio(chat_id, mp3, caption, title, artist)
     shutil.rmtree(d, ignore_errors=True)
 
-def main():
-    if not TOKEN:
-        print("Нет BOT_TOKEN"); return
+def bot_loop():
     offset = None
     print("Бот запущен")
     while True:
@@ -115,6 +114,21 @@ def main():
                 if "message" in u: handle(u["message"])
         except Exception as e:
             print("loop error:", e); time.sleep(2)
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+
+def main():
+    if not TOKEN:
+        print("Нет BOT_TOKEN"); return
+    threading.Thread(target=bot_loop, daemon=True).start()
+    port = int(os.environ.get("PORT", "10000"))
+    HTTPServer(("0.0.0.0", port), Health).serve_forever()
 
 if __name__ == "__main__":
     main()
