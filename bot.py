@@ -253,10 +253,11 @@ def handle(message):
 
         send(chat_id, "🎬 Вытаскиваю звук...")
         audio = extract_audio(f)
-        shutil.rmtree(f.parent, ignore_errors=True)
         if not audio:
+            shutil.rmtree(f.parent, ignore_errors=True)
             send(chat_id, "❌ Не удалось вытащить звук из видео.")
             return
+        shutil.rmtree(f.parent, ignore_errors=True)
         process_audio(chat_id, audio)
         return
 
