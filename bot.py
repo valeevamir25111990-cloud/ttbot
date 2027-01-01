@@ -1,4 +1,4 @@
-import os, re, time, tempfile, shutil, threading, subprocess
+import os, re, time, tempfile, shutil, threading, subprocess, json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import requests
@@ -107,10 +107,77 @@ def download_audio(url):
     return None
 
 
+def download_photo_via_page(url):
+    d = Path(tempfile.mkdtemp(prefix="tp_"))
+    try:
+        r = requests.get(
+            url,
+            timeout=30,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/122.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            allow_redirects=True,
+        )
+        print("tiktok page:", r.status_code, len(r.text), flush=True)
+        text = r.text
+        music_url = None
+
+        m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', text, re.S)
+        if m:
+            try:
+                data = json.loads(m.group(1))
+
+                def find_music(o):
+                    nonlocal music_url
+                    if isinstance(o, dict):
+                        if "music" in o and isinstance(o["music"], dict):
+                            pu = o["music"].get("playUrl")
+                            if pu:
+                                music_url = pu
+                                return
+                        for v in o.values():
+                            find_music(v)
+                    elif isinstance(o, list):
+                        for v in o:
+                            find_music(v)
+
+                find_music(data)
+            except Exception as e:
+                print("json parse error:", e, flush=True)
+
+        if not music_url:
+            mm = re.search(r'"playUrl":"(https:[^"]+)"', text)
+            if mm:
+                music_url = mm.group(1).replace("\\u002F", "/").replace("\\/", "/")
+
+        if not music_url:
+            print("music url not found in page", flush=True)
+            shutil.rmtree(d, ignore_errors=True)
+            return None
+
+        print("page music url:", music_url[:120], flush=True)
+        resp = requests.get(music_url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+        if resp.status_code == 200 and len(resp.content) > 1000:
+            out = d / "audio.mp3"
+            out.write_bytes(resp.content)
+            return out
+    except Exception as e:
+        print("page photo error:", e, flush=True)
+
+    shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
 def download_photo_audio(url):
+    page_audio = download_photo_via_page(url)
+    if page_audio:
+        return page_audio
+
     d = Path(tempfile.mkdtemp(prefix="tp_"))
 
-    # 1) yt-dlp
     cmd = [
         "yt-dlp", "--no-playlist", "--no-warnings",
         "--extractor-args", "tiktok:api_hostname=api22-normal-c-useast2a.tiktokv.com",
@@ -121,12 +188,10 @@ def download_photo_audio(url):
         subprocess.run(cmd, timeout=90, capture_output=True)
         files = list(d.glob("audio.*"))
         if files and files[0].stat().st_size > 1000:
-            print("photo: yt-dlp ok", flush=True)
             return files[0]
     except Exception as e:
         print("yt-dlp photo error:", e, flush=True)
 
-    # 2) tikwm GET
     try:
         r = requests.get(
             "https://www.tikwm.com/api/",
