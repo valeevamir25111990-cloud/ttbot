@@ -6,12 +6,11 @@ import requests
 TOKEN = "9220793080:AAFLIvia8GrnKz1h7-D_TMUx9M6X5zL-AGg"
 AUDD  = "9113fb93c4a0dde66f47aac8ff5b8400"
 API   = f"https://api.telegram.org/bot{TOKEN}"
+FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 URL_RE = re.compile(r"https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+")
 
 MENU = {
-    "keyboard": [
-        [{"text": "▶️ Старт"}],
-    ],
+    "keyboard": [[{"text": "▶️ Старт"}]],
     "resize_keyboard": True,
     "is_persistent": True,
 }
@@ -47,7 +46,7 @@ def send(chat_id, text, reply_markup=None):
         print("send error:", e, flush=True)
 
 
-def send_audio(chat_id, path, caption="", title="TikTok audio", performer="unknown"):
+def send_audio(chat_id, path, caption="", title="Audio", performer="unknown"):
     try:
         with open(path, "rb") as f:
             requests.post(
@@ -84,12 +83,85 @@ def download_audio(url):
             subprocess.run(cmd, timeout=90, capture_output=True)
             files = list(d.glob("audio.*"))
             if files and files[0].stat().st_size > 1000:
-                print("downloaded:", files[0].name, files[0].stat().st_size, flush=True)
                 return files[0]
         except Exception as e:
             print("yt-dlp error:", e, flush=True)
             time.sleep(2)
     shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+def download_tg_file(file_id):
+    try:
+        r = requests.get(
+            f"{API}/getFile",
+            params={"file_id": file_id},
+            timeout=20,
+        ).json()
+        if not r.get("ok"):
+            print("getFile error:", r, flush=True)
+            return None
+
+        file_path = r["result"]["file_path"]
+        url = f"{FILE_API}/{file_path}"
+        d = Path(tempfile.mkdtemp(prefix="tg_"))
+        out = d / Path(file_path).name
+
+        resp = requests.get(url, timeout=120, stream=True)
+        if resp.status_code != 200:
+            shutil.rmtree(d, ignore_errors=True)
+            return None
+
+        with open(out, "wb") as f:
+            for chunk in resp.iter_content(8192):
+                f.write(chunk)
+        return out
+    except Exception as e:
+        print("download_tg_file error:", e, flush=True)
+        return None
+
+
+def get_ffmpeg_bin():
+    ff = shutil.which("ffmpeg")
+    if ff:
+        return ff
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as e:
+        print("imageio_ffmpeg error:", e, flush=True)
+        return None
+
+
+def extract_audio(src: Path):
+    ffmpeg_bin = get_ffmpeg_bin()
+    if not ffmpeg_bin:
+        print("ffmpeg not found", flush=True)
+        return None
+
+    out = src.parent / "audio.mp3"
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(src),
+        "-vn",
+        "-acodec",
+        "libmp3lame",
+        "-ab",
+        "128k",
+        "-ar",
+        "44100",
+        str(out),
+    ]
+    try:
+        subprocess.run(cmd, timeout=120, capture_output=True)
+    except Exception as e:
+        print("extract_audio error:", e, flush=True)
+        return None
+
+    if out.exists() and out.stat().st_size > 1000:
+        return out
     return None
 
 
@@ -121,33 +193,11 @@ def recognize(audio_path):
     return None
 
 
-def handle(message):
-    chat_id = message["chat"]["id"]
-    text = message.get("text", "") or ""
-
-    if text.startswith("/start") or text.startswith("/help") or text == "▶️ Старт":
-        send(
-            chat_id,
-            "Привет! Пришли ссылку на видео TikTok — найду трек и пришлю mp3.",
-            reply_markup=MENU,
-        )
-        return
-
-    m = URL_RE.search(text)
-    if not m:
-        send(chat_id, "Не вижу ссылку TikTok. Пришли ссылку или нажми кнопку «▶️ Старт».")
-        return
-
-    send(chat_id, "⏳ Скачиваю аудио...")
-    mp3 = download_audio(m.group(0).strip())
-    if not mp3:
-        send(chat_id, "❌ Не удалось получить аудио.")
-        return
-
+def process_audio(chat_id, audio_path):
     send(chat_id, "🎧 Распознаю трек...")
-    track = recognize(mp3)
+    track = recognize(audio_path)
 
-    title = track["title"] if track else "TikTok audio"
+    title = track["title"] if track else "Аудио"
     artist = track["artist"] if track else "unknown"
     caption = f"🎵 <b>{title}</b>\nИсполнитель: {artist}"
     if track and track.get("album"):
@@ -156,8 +206,61 @@ def handle(message):
         caption += f"\n<a href=\"{track['url']}\">Открыть</a>"
 
     send(chat_id, "📤 Отправляю mp3...")
-    send_audio(chat_id, mp3, caption, title, artist)
-    shutil.rmtree(mp3.parent, ignore_errors=True)
+    send_audio(chat_id, audio_path, caption, title, artist)
+    shutil.rmtree(audio_path.parent, ignore_errors=True)
+
+
+def handle(message):
+    chat_id = message["chat"]["id"]
+    text = message.get("text", "") or ""
+
+    if text.startswith("/start") or text.startswith("/help") or text == "▶️ Старт":
+        send(
+            chat_id,
+            "Привет! Пришли ссылку TikTok или видео/аудио-файл — найду трек на фоне.",
+            reply_markup=MENU,
+        )
+        return
+
+    m = URL_RE.search(text)
+    if m:
+        send(chat_id, "⏳ Скачиваю аудио...")
+        mp3 = download_audio(m.group(0).strip())
+        if not mp3:
+            send(chat_id, "❌ Не удалось получить аудио.")
+            return
+        process_audio(chat_id, mp3)
+        return
+
+    media = None
+    if "video" in message:
+        media = message["video"]
+    elif "document" in message:
+        media = message["document"]
+    elif "audio" in message:
+        media = message["audio"]
+
+    if media:
+        send(chat_id, "⏳ Скачиваю файл...")
+        f = download_tg_file(media["file_id"])
+        if not f:
+            send(chat_id, "❌ Не удалось скачать файл.")
+            return
+
+        if f.suffix.lower() in (".mp3", ".ogg", ".m4a", ".wav"):
+            process_audio(chat_id, f)
+            return
+
+        send(chat_id, "🎬 Вытаскиваю звук...")
+        audio = extract_audio(f)
+        shutil.rmtree(f.parent, ignore_errors=True)
+        if not audio:
+            send(chat_id, "❌ Не удалось вытащить звук из видео.")
+            return
+        process_audio(chat_id, audio)
+        return
+
+    send(chat_id, "Пришли ссылку TikTok или видео/аудио-файл — найду трек.")
 
 
 def bot_loop():
