@@ -30,14 +30,17 @@ def get_updates(offset=None):
         r.raise_for_status()
         return r.json().get("result", [])
     except Exception as e:
-        print("getUpdates error:", e, flush=True); time.sleep(2); return []
+        print("getUpdates error:", e, flush=True)
+        time.sleep(2)
+        return []
 
 
 def send(chat_id, text, reply_markup=None):
     try:
         payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
                    "disable_web_page_preview": True}
-        if reply_markup: payload["reply_markup"] = reply_markup
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         requests.post(f"{API}/sendMessage", json=payload, timeout=20)
     except Exception as e:
         print("send error:", e, flush=True)
@@ -46,7 +49,8 @@ def send(chat_id, text, reply_markup=None):
 def answer_callback(cb_id, text=None, show_alert=False):
     try:
         payload = {"callback_query_id": cb_id, "show_alert": show_alert}
-        if text: payload["text"] = text
+        if text:
+            payload["text"] = text
         requests.post(f"{API}/answerCallbackQuery", json=payload, timeout=15)
     except Exception as e:
         print("callback error:", e, flush=True)
@@ -54,28 +58,41 @@ def answer_callback(cb_id, text=None, show_alert=False):
 
 def send_audio(chat_id, path, caption="", title="Audio", performer="unknown", thumb_url=None):
     try:
-        files = {"audio": (Path(path).name, open(path, "rb"), "audio/mpeg")}
-        data = {"chat_id": chat_id, "title": title[:64],
-                "performer": performer[:64], "caption": caption[:1024], "parse_mode": "HTML"}
-        thumb = None
-        if thumb_url:
-            try:
-                r = requests.get(thumb_url, timeout=20)
-                if r.status_code == 200 and len(r.content) > 1000:
-                    thumb = ("thumb.jpg", r.content, "image/jpeg")
-                    files["thumbnail"] = thumb
-            except Exception:
-                pass
-        requests.post(f"{API}/sendAudio", data=data, files=files, timeout=120)
-        files["audio"][1].close()
+        with open(path, "rb") as f:
+            files = {"audio": (Path(path).name, f, "audio/mpeg")}
+            data = {
+                "chat_id": chat_id,
+                "title": title[:64],
+                "performer": performer[:64],
+                "caption": caption[:1024],
+                "parse_mode": "HTML",
+            }
+            if thumb_url:
+                try:
+                    tr = requests.get(thumb_url, timeout=20)
+                    if tr.status_code == 200 and len(tr.content) > 1000:
+                        files["thumbnail"] = ("thumb.jpg", tr.content, "image/jpeg")
+                except Exception:
+                    pass
+            requests.post(f"{API}/sendAudio", data=data, files=files, timeout=120)
     except Exception as e:
         print("sendAudio error:", e, flush=True)
 
 
 def download_audio(url):
+    """Достаёт аудио через yt-dlp. Для /video/ и /photo/."""
     d = Path(tempfile.mkdtemp(prefix="tt_"))
-    cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "-x", "--audio-format", "mp3",
-           "-o", str(d / "audio.%(ext)s"), url]
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "-o",
+        str(d / "audio.%(ext)s"),
+        url,
+    ]
     for attempt in range(2):
         try:
             subprocess.run(cmd, timeout=90, capture_output=True)
@@ -83,7 +100,61 @@ def download_audio(url):
             if files and files[0].stat().st_size > 1000:
                 return files[0]
         except Exception as e:
-            print("yt-dlp error:", e, flush=True); time.sleep(2)
+            print("yt-dlp error:", e, flush=True)
+            time.sleep(2)
+    shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+def download_photo_audio(url):
+    """Для фото-постов: пробуем yt-dlp с другой стратегией + tikwm fallback."""
+    # 1) пробуем yt-dlp с дополнительными флагами для photo-постов
+    d = Path(tempfile.mkdtemp(prefix="tp_"))
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--extractor-args", "tiktok:api_hostname=api22-normal-c-useast2a.tiktokv.com",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "-o",
+        str(d / "audio.%(ext)s"),
+        url,
+    ]
+    try:
+        subprocess.run(cmd, timeout=90, capture_output=True)
+        files = list(d.glob("audio.*"))
+        if files and files[0].stat().st_size > 1000:
+            return files[0]
+    except Exception as e:
+        print("yt-dlp photo error:", e, flush=True)
+
+    # 2) fallback: tikwm — для photo-постов он часто отдаёт music/play
+    try:
+        r = requests.post(
+            "https://www.tikwm.com/api/",
+            data={"url": url, "hd": 1},
+            timeout=30,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        j = r.json()
+        print("tikwm photo raw:", r.status_code, str(j)[:200], flush=True)
+        if j.get("code") == 0 and j.get("data"):
+            music = j["data"].get("music")
+            play = j["data"].get("play")
+            src = music or play
+            if src:
+                if src.startswith("/"):
+                    src = "https://www.tikwm.com" + src
+                resp = requests.get(src, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    out = d / "audio.mp3"
+                    out.write_bytes(resp.content)
+                    return out
+    except Exception as e:
+        print("tikwm photo error:", e, flush=True)
+
     shutil.rmtree(d, ignore_errors=True)
     return None
 
@@ -91,66 +162,93 @@ def download_audio(url):
 def download_tg_file(file_id):
     try:
         r = requests.get(f"{API}/getFile", params={"file_id": file_id}, timeout=20).json()
-        if not r.get("ok"): return None
+        if not r.get("ok"):
+            return None
         file_path = r["result"]["file_path"]
         d = Path(tempfile.mkdtemp(prefix="tg_"))
         out = d / Path(file_path).name
         resp = requests.get(f"{FILE_API}/{file_path}", timeout=120, stream=True)
         if resp.status_code != 200:
-            shutil.rmtree(d, ignore_errors=True); return None
+            shutil.rmtree(d, ignore_errors=True)
+            return None
         with open(out, "wb") as f:
-            for chunk in resp.iter_content(8192): f.write(chunk)
+            for chunk in resp.iter_content(8192):
+                f.write(chunk)
         return out
     except Exception as e:
-        print("download_tg_file error:", e, flush=True); return None
+        print("download_tg_file error:", e, flush=True)
+        return None
 
 
 def get_ffmpeg_bin():
     ff = shutil.which("ffmpeg")
-    if ff: return ff
+    if ff:
+        return ff
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception as e:
-        print("imageio_ffmpeg error:", e, flush=True); return None
+        print("imageio_ffmpeg error:", e, flush=True)
+        return None
 
 
 def extract_audio(src: Path):
     ffmpeg_bin = get_ffmpeg_bin()
-    if not ffmpeg_bin: return None
+    if not ffmpeg_bin:
+        return None
     out = src.parent / "audio.mp3"
-    cmd = [ffmpeg_bin, "-y", "-i", str(src), "-vn", "-acodec", "libmp3lame",
-           "-ab", "128k", "-ar", "44100", str(out)]
+    cmd = [
+        ffmpeg_bin, "-y", "-i", str(src), "-vn",
+        "-acodec", "libmp3lame", "-ab", "128k", "-ar", "44100", str(out),
+    ]
     try:
         subprocess.run(cmd, timeout=120, capture_output=True)
     except Exception as e:
-        print("extract_audio error:", e, flush=True); return None
+        print("extract_audio error:", e, flush=True)
+        return None
     return out if out.exists() and out.stat().st_size > 1000 else None
 
 
 def recognize(audio_path):
-    if not AUDD: return None
+    if not AUDD:
+        return None
     for attempt in range(3):
         try:
             with open(audio_path, "rb") as f:
-                r = requests.post("https://api.audd.io/",
+                r = requests.post(
+                    "https://api.audd.io/",
                     data={"api_token": AUDD, "return": "apple_music,spotify"},
-                    files={"file": f}, timeout=90)
+                    files={"file": f},
+                    timeout=90,
+                )
             j = r.json()
             if j.get("status") == "success" and j.get("result"):
                 res = j["result"]
-                return {"title": res.get("title", "—"), "artist": res.get("artist", "—"),
-                        "album": res.get("album", ""), "url": res.get("song_link") or "",
-                        "thumb": (res.get("spotify") or {}).get("album", {}).get("images", [{}])[0].get("url") if res.get("spotify") else None}
+                thumb = None
+                try:
+                    spot = res.get("spotify") or {}
+                    imgs = (spot.get("album") or {}).get("images") or []
+                    if imgs:
+                        thumb = imgs[0].get("url")
+                except Exception:
+                    pass
+                return {
+                    "title": res.get("title", "—"),
+                    "artist": res.get("artist", "—"),
+                    "album": res.get("album", ""),
+                    "url": res.get("song_link") or "",
+                    "thumb": thumb,
+                }
             return None
         except Exception as e:
-            print(f"audd error ({attempt+1}):", e, flush=True); time.sleep(3)
+            print(f"audd error ({attempt+1}):", e, flush=True)
+            time.sleep(3)
     return None
 
 
 def build_caption(track):
     if not track:
-        return "🎵 <b>Аудио из видео</b>\n<i>трек не распознан</i>"
+        return "🎵 <b>Аудио из поста</b>\n<i>трек не распознан</i>"
     lines = [
         "🎵 <b>" + track["title"] + "</b>",
         "👤 " + track["artist"],
@@ -193,8 +291,15 @@ def handle(message):
 
     m = URL_RE.search(text)
     if m:
+        url = m.group(0).strip()
+        is_photo = "/photo/" in url
         send(chat_id, "⏳ <i>Скачиваю аудио...</i>")
-        mp3 = download_audio(m.group(0).strip())
+
+        if is_photo:
+            mp3 = download_photo_audio(url)
+        else:
+            mp3 = download_audio(url)
+
         if not mp3:
             send(chat_id, "❌ <b>Не удалось получить аудио</b>\nПопробуй другую ссылку.")
             return
@@ -202,9 +307,12 @@ def handle(message):
         return
 
     media = None
-    if "video" in message: media = message["video"]
-    elif "document" in message: media = message["document"]
-    elif "audio" in message: media = message["audio"]
+    if "video" in message:
+        media = message["video"]
+    elif "document" in message:
+        media = message["document"]
+    elif "audio" in message:
+        media = message["audio"]
 
     if media:
         send(chat_id, "⏳ <i>Скачиваю файл...</i>")
@@ -213,14 +321,16 @@ def handle(message):
             send(chat_id, "❌ <b>Не удалось скачать файл</b>")
             return
         if f.suffix.lower() in (".mp3", ".ogg", ".m4a", ".wav"):
-            process_audio(chat_id, f); return
+            process_audio(chat_id, f)
+            return
         send(chat_id, "🎬 <i>Вытаскиваю звук...</i>")
         audio = extract_audio(f)
         if not audio:
             shutil.rmtree(f.parent, ignore_errors=True)
             send(chat_id, "❌ <b>Не удалось вытащить звук</b>")
             return
-        process_audio(chat_id, audio); return
+        process_audio(chat_id, audio)
+        return
 
     send(chat_id, "Пришли <b>ссылку TikTok</b> или <b>видео/аудио-файл</b>.")
 
@@ -231,20 +341,21 @@ def handle_callback(cq):
     answer_callback(cq["id"])
     if data == "help":
         send(chat_id, "❓ <b>Помощь</b>\n\n"
-             "1. Скопируй ссылку на видео TikTok\n"
+             "1. Скопируй ссылку на видео или фото-пост TikTok\n"
              "2. Пришли её сюда\n"
              "3. Дождись mp3 и названия трека\n\n"
              "Можно также кидать <b>видео/аудио-файл</b>.")
     elif data == "about":
         send(chat_id, "ℹ️ <b>О боте</b>\n\n"
-             "Бот распознаёт музыку из TikTok и видеофайлов.\n"
+             "Бот распознаёт музыку из TikTok (видео и фото-посты) и видеофайлов.\n"
              "Работает 24/7 на облаке.\n\n"
              "<i>spectral · TRIUMPH</i>")
     elif data == "example":
         send(chat_id, "🎵 <b>Пример</b>\n\n"
-             "Кинь любую ссылку вида:\n"
-             "<code>https://www.tiktok.com/@user/video/1234567890</code>\n\n"
-             "или видеофайл — я пришлю трек.")
+             "Кинь ссылку вида:\n"
+             "<code>https://www.tiktok.com/@user/video/1234567890</code>\n"
+             "или фото-пост:\n"
+             "<code>https://www.tiktok.com/@user/photo/1234567890</code>")
 
 
 def bot_loop():
@@ -254,21 +365,29 @@ def bot_loop():
         try:
             for u in get_updates(offset):
                 offset = u["update_id"] + 1
-                if "message" in u: handle(u["message"])
-                elif "callback_query" in u: handle_callback(u["callback_query"])
+                if "message" in u:
+                    handle(u["message"])
+                elif "callback_query" in u:
+                    handle_callback(u["callback_query"])
         except Exception as e:
-            print("loop error:", e, flush=True); time.sleep(2)
+            print("loop error:", e, flush=True)
+            time.sleep(2)
 
 
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
-    def log_message(self, *a): pass
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
 
 
 def main():
     if not TOKEN:
-        print("Нет BOT_TOKEN"); return
+        print("Нет BOT_TOKEN")
+        return
     threading.Thread(target=bot_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     HTTPServer(("0.0.0.0", port), Health).serve_forever()
