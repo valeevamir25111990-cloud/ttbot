@@ -26,7 +26,11 @@ START_INLINE = {
 
 def get_updates(offset=None):
     try:
-        r = requests.get(f"{API}/getUpdates", params={"timeout": 25, "offset": offset}, timeout=35)
+        r = requests.get(
+            f"{API}/getUpdates",
+            params={"timeout": 25, "offset": offset},
+            timeout=35,
+        )
         r.raise_for_status()
         return r.json().get("result", [])
     except Exception as e:
@@ -37,8 +41,12 @@ def get_updates(offset=None):
 
 def send(chat_id, text, reply_markup=None):
     try:
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                   "disable_web_page_preview": True}
+        payload = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
         if reply_markup:
             payload["reply_markup"] = reply_markup
         requests.post(f"{API}/sendMessage", json=payload, timeout=20)
@@ -80,18 +88,11 @@ def send_audio(chat_id, path, caption="", title="Audio", performer="unknown", th
 
 
 def download_audio(url):
-    """Достаёт аудио через yt-dlp. Для /video/ и /photo/."""
     d = Path(tempfile.mkdtemp(prefix="tt_"))
     cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "-x",
-        "--audio-format",
-        "mp3",
-        "-o",
-        str(d / "audio.%(ext)s"),
-        url,
+        "yt-dlp", "--no-playlist", "--no-warnings",
+        "-x", "--audio-format", "mp3",
+        "-o", str(d / "audio.%(ext)s"), url,
     ]
     for attempt in range(2):
         try:
@@ -107,43 +108,40 @@ def download_audio(url):
 
 
 def download_photo_audio(url):
-    """Для фото-постов: пробуем yt-dlp с другой стратегией + tikwm fallback."""
-    # 1) пробуем yt-dlp с дополнительными флагами для photo-постов
     d = Path(tempfile.mkdtemp(prefix="tp_"))
+
+    # 1) yt-dlp
     cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
+        "yt-dlp", "--no-playlist", "--no-warnings",
         "--extractor-args", "tiktok:api_hostname=api22-normal-c-useast2a.tiktokv.com",
-        "-x",
-        "--audio-format",
-        "mp3",
-        "-o",
-        str(d / "audio.%(ext)s"),
-        url,
+        "-x", "--audio-format", "mp3",
+        "-o", str(d / "audio.%(ext)s"), url,
     ]
     try:
         subprocess.run(cmd, timeout=90, capture_output=True)
         files = list(d.glob("audio.*"))
         if files and files[0].stat().st_size > 1000:
+            print("photo: yt-dlp ok", flush=True)
             return files[0]
     except Exception as e:
         print("yt-dlp photo error:", e, flush=True)
 
-    # 2) fallback: tikwm — для photo-постов он часто отдаёт music/play
+    # 2) tikwm GET
     try:
-        r = requests.post(
+        r = requests.get(
             "https://www.tikwm.com/api/",
-            data={"url": url, "hd": 1},
+            params={"url": url, "hd": 1},
             timeout=30,
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13)"},
         )
-        j = r.json()
-        print("tikwm photo raw:", r.status_code, str(j)[:200], flush=True)
-        if j.get("code") == 0 and j.get("data"):
-            music = j["data"].get("music")
-            play = j["data"].get("play")
-            src = music or play
+        print("tikwm photo raw:", r.status_code, r.headers.get("content-type"), r.text[:300], flush=True)
+        try:
+            j = r.json()
+        except Exception:
+            j = None
+        if j and j.get("code") == 0 and j.get("data"):
+            data = j["data"]
+            src = data.get("music") or data.get("play")
             if src:
                 if src.startswith("/"):
                     src = "https://www.tikwm.com" + src
